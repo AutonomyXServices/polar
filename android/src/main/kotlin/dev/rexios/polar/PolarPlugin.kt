@@ -641,7 +641,12 @@ class PolarPlugin :
         val arguments = call.arguments as List<*>
         val identifier = arguments[0] as String
         val feature = gson.fromJson(arguments[1] as String, PolarDeviceDataType::class.java)
-        val settings = gson.fromJson(arguments[2] as String, PolarSensorSetting::class.java)
+        // settings is null for data types without sensor settings (e.g. PPI).
+        // Casting a null argument to non-nullable String threw
+        // "null cannot be cast to non-null type kotlin.String", so handle null.
+        val settings = (arguments[2] as String?)?.let {
+            gson.fromJson(it, PolarSensorSetting::class.java)
+        }
 
         wrapper.api
             .startOfflineRecording(identifier, feature, settings)
