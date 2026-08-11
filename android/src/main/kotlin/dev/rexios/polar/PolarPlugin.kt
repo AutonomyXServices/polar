@@ -1461,9 +1461,16 @@ class PolarPlugin :
                 wrapper.success("firmwareUpdateCheckStatusReceived", listOf(identifier, json))
                 runOnUiThread { result.success(null) }
             }, {
-                runOnUiThread {
-                    result.error(it.toString(), it.message, null)
-                }
+                // Mirror iOS (SwiftPolarPlugin.checkFirmwareUpdate onError): surface the
+                // error as a `failed` event. The Dart layer invokes this method without
+                // awaiting its result and only listens to the event channel, so a
+                // result.error(...) here is silently dropped and the app's
+                // `.first.timeout(30s)` hangs. Emitting the event lets the stream complete.
+                val failedJson = gson.toJson(
+                    mapOf("type" to "failed", "details" to (it.message ?: it.toString()))
+                )
+                wrapper.success("firmwareUpdateCheckStatusReceived", listOf(identifier, failedJson))
+                runOnUiThread { result.success(null) }
             })
     }
 
@@ -1507,9 +1514,14 @@ class PolarPlugin :
                     wrapper.success("firmwareUpdateStatusReceived", listOf(identifier, completedJson))
                     runOnUiThread { result.success(null) }
                 } else {
-                    runOnUiThread {
-                        result.error(error.toString(), error.message, null)
-                    }
+                    // Mirror the check path: surface a `failed` event so the Dart update
+                    // stream emits instead of the result.error being dropped (same
+                    // invokeMethod-without-await pattern), which would hang the UI.
+                    val failedJson = gson.toJson(
+                        mapOf("type" to "failed", "details" to (error.message ?: error.toString()))
+                    )
+                    wrapper.success("firmwareUpdateStatusReceived", listOf(identifier, failedJson))
+                    runOnUiThread { result.success(null) }
                 }
             }, {
                 runOnUiThread { result.success(null) }
