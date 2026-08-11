@@ -46,7 +46,10 @@ import io.flutter.plugin.common.MethodCall
 import io.flutter.plugin.common.MethodChannel
 import io.flutter.plugin.common.MethodChannel.MethodCallHandler
 import io.flutter.plugin.common.MethodChannel.Result
+import io.reactivex.rxjava3.core.Flowable
+import io.reactivex.rxjava3.core.Observable
 import io.reactivex.rxjava3.disposables.Disposable
+import io.reactivex.rxjava3.schedulers.Schedulers
 import java.lang.reflect.Type
 import java.time.Instant
 import java.time.LocalDate
@@ -1454,18 +1457,28 @@ class PolarPlugin :
             return
         }
 
-        wrapper.api
-            .checkFirmwareUpdate(identifier)
+        // SDK 6.16.1's Android checkFirmwareUpdate is EAGER: it runs a blocking PFTP
+        // read (readDeviceFirmwareInfo(...).blockingGet(), BDBleApiImpl.kt:3186) on the
+        // calling thread BEFORE constructing the Observable, and failures in that phase
+        // are thrown synchronously rather than delivered to onError. Called directly
+        // from the platform main thread (as method-channel handlers are), that parks the
+        // UI thread — up to the SDK's 90s PFTP timeout, or indefinitely while the
+        // offline-recording drain holds the PFTP mutex — and no event is ever emitted.
+        // defer + subscribeOn(io) makes the whole call lazy on a background thread, so
+        // both the hang and the sync throw become observable outcomes, and the SDK's
+        // synchronous Retrofit call also runs off-main. (iOS's SDK is fully reactive,
+        // which is why the identical Dart code works there.)
+        Observable.defer { wrapper.api.checkFirmwareUpdate(identifier) }
+            .subscribeOn(Schedulers.io())
             .subscribe({
                 val json = gson.toJson(checkFirmwareUpdateStatusToMap(it))
                 wrapper.success("firmwareUpdateCheckStatusReceived", listOf(identifier, json))
                 runOnUiThread { result.success(null) }
             }, {
-                // Mirror iOS (SwiftPolarPlugin.checkFirmwareUpdate onError): surface the
-                // error as a `failed` event. The Dart layer invokes this method without
-                // awaiting its result and only listens to the event channel, so a
-                // result.error(...) here is silently dropped and the app's
-                // `.first.timeout(30s)` hangs. Emitting the event lets the stream complete.
+                // Surface the error as a `failed` event (mirrors iOS). The Dart layer
+                // invokes this method without awaiting its result and only listens to
+                // the event channel, so a result.error(...) here would be silently
+                // dropped. wrapper.success hops to the UI thread internally.
                 val failedJson = gson.toJson(
                     mapOf("type" to "failed", "details" to (it.message ?: it.toString()))
                 )
@@ -1490,15 +1503,24 @@ class PolarPlugin :
             return
         }
 
-        val flowable = if (firmwareUrl != null) {
-            wrapper.api.updateFirmware(identifier, firmwareUrl)
-        } else {
-            wrapper.api.updateFirmware(identifier)
+        // Unlike checkFirmwareUpdate, the SDK's updateFirmware body is already lazy
+        // (inside Observable.create) and the SDK itself subscribes it on Schedulers.io
+        // (BDBleApiImpl.kt:2938-2940, :3131-3132) — it never blocked the caller thread.
+        // The defer + subscribeOn wrapper here is defense-in-depth only: it keeps both
+        // firmware paths uniform and guards against a future SDK version regressing to
+        // an eager call-time body.
+        val flowable = Flowable.defer {
+            if (firmwareUrl != null) {
+                wrapper.api.updateFirmware(identifier, firmwareUrl)
+            } else {
+                wrapper.api.updateFirmware(identifier)
+            }
         }
 
         var lastStatus: FirmwareUpdateStatus? = null
 
         flowable
+            .subscribeOn(Schedulers.io())
             .doOnNext { lastStatus = it }
             .subscribe({
                 val json = gson.toJson(firmwareUpdateStatusToMap(it))
@@ -1654,6 +1676,17 @@ class PolarWrapper(
     init {
         android.util.Log.d("PolarPlugin", "PolarWrapper init: setting API callback")
         api.setApiCallback(this)
+        // Route Polar SDK internal logs (PFTP requests, timeouts, FWU progress) to
+        // logcat — release builds included. Without this the SDK's logger is null and
+        // every internal diagnostic is silently dropped.
+        // Filter out BleLogger.d_hex lines (formatted "... HEX: <bytes>"): they dump
+        // every PMD/PFTP packet — raw physiological bytes — which floods logd (chatty
+        // rate-limiting would then drop the diagnostics we want) and doesn't belong in
+        // participants' logcat/bug reports.
+        // View with: adb logcat -s PolarSDK:D PolarPlugin:D
+        api.setApiLogger { str ->
+            if (!str.contains(" HEX: ")) android.util.Log.d("PolarSDK", str)
+        }
     }
 
     fun addSink(
