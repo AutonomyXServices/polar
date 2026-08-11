@@ -48,6 +48,50 @@ Info.plist:
 ## Usage
 
 <!-- embedme readme/usage.dart -->
+
+## Firmware Updates
+
+You can check if there is a firmware update available for your Polar device and perform the update directly through the plugin.
+
+### Checking for Updates
+
+The `checkFirmwareUpdate()` method returns a stream of `PolarFirmwareUpdateCheckStatus` events:
+
+```dart
+polar.checkFirmwareUpdate(identifier).listen((status) {
+  if (status.type == 'available') {
+    debugPrint('Update available: ${status.version}');
+  } else {
+    debugPrint('No update available: ${status.details ?? ''}');
+  }
+});
+```
+
+### Performing Firmware Update
+
+To update the firmware, simply call the `updateFirmware()` method. This will update the device with the latest available firmware using the [Polar Firmware Management API](https://firmware-management.polar.com/docs/).
+
+`updateFirmware()` returns a stream of `PolarFirmwareUpdateStatus` events you can listen to in order to monitor progress:
+
+```dart
+final updateSubscription = polar.updateFirmware(identifier).listen((status) {
+  debugPrint('Firmware update status: ${status.type} ${status.details ?? ''}');
+
+  if (status.type == 'completed') {
+    debugPrint('Firmware update completed!');
+  }
+});
+
+// Don't forget to cancel the subscription when done
+await updateSubscription.cancel();
+```
+
+### ⚠️ Important Notes
+
+- **Performing firmware update with Polar devices will erase all data inside the device**, including SDK offline recordings. Please make sure to sync any data you wish to retrieve before doing it.
+- `doFirstTimeUse()` is **not** necessary to do after firmware update, as there is automatic backup to send user settings back to the device as the last step of the firmware update process.
+
+<!-- embedme readme/usage.dart -->
 ```dart
 import 'package:flutter/foundation.dart';
 import 'package:polar/polar.dart';

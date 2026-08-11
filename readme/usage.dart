@@ -15,8 +15,9 @@ void streamWhenReady() async {
         e.identifier == identifier &&
         e.feature == PolarSdkFeature.onlineStreaming,
   );
-  final availabletypes =
-      await polar.getAvailableOnlineStreamDataTypes(identifier);
+  final availabletypes = await polar.getAvailableOnlineStreamDataTypes(
+    identifier,
+  );
 
   debugPrint('available types: $availabletypes');
 
@@ -35,4 +36,28 @@ void streamWhenReady() async {
         .startAccStreaming(identifier)
         .listen((e) => debugPrint('ACC data received'));
   }
+}
+
+void firmwareUpdateExample() {
+  // Check if a firmware update is available
+  polar.checkFirmwareUpdate(identifier).listen((status) {
+    debugPrint('Firmware update check: ${status.type}');
+    if (status.type == 'available') {
+      debugPrint('Available version: ${status.version}');
+
+      // Perform the firmware update
+      // WARNING: This will erase all data on the device
+      polar.updateFirmware(identifier).listen((update) {
+        debugPrint(
+          'Firmware update status: ${update.type} ${update.details ?? ''}',
+        );
+
+        if (update.type == 'completed') {
+          debugPrint('Firmware update completed!');
+        }
+      });
+    } else {
+      debugPrint('No firmware update available: ${status.details ?? ''}');
+    }
+  });
 }

@@ -43,7 +43,59 @@ public class SwiftPolarPlugin:
 
   var api: PolarBleApi!
   var events: FlutterEventSink?
-
+  
+  /// Serial queue for thread-safe access to caches
+  private let cacheQueue = DispatchQueue(label: "polar.plugin.cache.queue")
+  
+  /// Cache for device information received via DIS callbacks
+  /// Key: device identifier, Value: Dictionary of DIS key-value pairs
+  private var _deviceInfoCache = [String: [String: String]]()
+  
+  /// Cache for battery levels received via callbacks
+  /// Key: device identifier, Value: battery level
+  private var _batteryLevelCache = [String: UInt]()
+  
+  /// Thread-safe access to deviceInfoCache
+  var deviceInfoCache: [String: [String: String]] {
+    get { cacheQueue.sync { _deviceInfoCache } }
+  }
+  
+  /// Thread-safe setter for deviceInfoCache
+  func setDeviceInfo(_ identifier: String, _ key: String, _ value: String) {
+    cacheQueue.async { [weak self] in
+      if self?._deviceInfoCache[identifier] == nil {
+        self?._deviceInfoCache[identifier] = [:]
+      }
+      self?._deviceInfoCache[identifier]?[key] = value
+    }
+  }
+  
+  /// Thread-safe removal from deviceInfoCache
+  func removeDeviceInfo(_ identifier: String) {
+    cacheQueue.async { [weak self] in
+      self?._deviceInfoCache.removeValue(forKey: identifier)
+    }
+  }
+  
+  /// Thread-safe access to batteryLevelCache
+  var batteryLevelCache: [String: UInt] {
+    get { cacheQueue.sync { _batteryLevelCache } }
+  }
+  
+  /// Thread-safe setter for batteryLevelCache
+  func setBatteryLevel(_ identifier: String, _ level: UInt) {
+    cacheQueue.async { [weak self] in
+      self?._batteryLevelCache[identifier] = level
+    }
+  }
+  
+  /// Thread-safe removal from batteryLevelCache
+  func removeBatteryLevel(_ identifier: String) {
+    cacheQueue.async { [weak self] in
+      self?._batteryLevelCache.removeValue(forKey: identifier)
+    }
+  }
+    
   init(
     messenger: FlutterBinaryMessenger,
     methodChannel: FlutterMethodChannel,
@@ -122,6 +174,10 @@ public class SwiftPolarPlugin:
         doFactoryReset(call, result)
       case "doRestart":
         doRestart(call, result)
+      case "checkFirmwareUpdate":
+        checkFirmwareUpdate(call, result)
+      case "updateFirmware":
+        updateFirmware(call, result)
       case "enableSdkMode":
         enableSdkMode(call, result)
       case "disableSdkMode":
@@ -176,10 +232,10 @@ public class SwiftPolarPlugin:
         sendInitializationAndStartSyncNotifications(call, result)
       case "sendTerminateAndStopSyncNotifications":
         sendTerminateAndStopSyncNotifications(call, result)
-      case "checkFirmwareUpdate":
-        checkFirmwareUpdate(call, result)
-      case "updateFirmware":
-        updateFirmware(call, result)
+      case "requestDeviceInformation":
+        requestDeviceInformation(call, result)
+      case "requestBatteryStatus":
+        requestBatteryStatus(call, result)
       default: result(FlutterMethodNotImplemented)
       }
     } catch {
@@ -534,6 +590,7 @@ public class SwiftPolarPlugin:
     else {
       return
     }
+    print("📱 iOS Device connected: \(polarDeviceInfo.deviceId)")
     success("deviceConnected", data: data)
   }
 
@@ -542,10 +599,18 @@ public class SwiftPolarPlugin:
     else {
       return
     }
+    
+    // Clear cached device information and battery level when device disconnects
+    removeDeviceInfo(polarDeviceInfo.deviceId)
+    removeBatteryLevel(polarDeviceInfo.deviceId)
+    
     success("deviceDisconnected", data: [data, pairingError])
   }
 
   public func batteryLevelReceived(_ identifier: String, batteryLevel: UInt) {
+    // Cache the battery level for later retrieval
+    setBatteryLevel(identifier, batteryLevel)
+    
     success("batteryLevelReceived", data: [identifier, batteryLevel])
   }
 
@@ -584,14 +649,58 @@ public class SwiftPolarPlugin:
   }
 
   public func disInformationReceived(_ identifier: String, uuid: CBUUID, value: String) {
-    success(
+      // Cache the device information for later retrieval
+      // Map standard Bluetooth DIS UUIDs to readable keys
+      if let key = mapDISUUIDToKey(uuid) {
+        setDeviceInfo(identifier, key, value)
+        
+        // Log for debugging
+        print("📱 iOS DIS callback (UUID) - Device: \(identifier), UUID: \(uuid.uuidString), Key: \(key), Value: \(value)")
+      } else {
+        print("📱 iOS DIS callback (UUID) - Skipping UUID \(uuid.uuidString) (binary/unknown data)")
+      }
+      
+      success(
       "disInformationReceived", data: [identifier, uuid.uuidString, value])
+  }
+  
+  private func mapDISUUIDToKey(_ uuid: CBUUID) -> String? {
+    // Standard Bluetooth DIS (Device Information Service) characteristic UUIDs
+    let uuidStr = uuid.uuidString.uppercased()
+    switch uuidStr {
+    case "2A29": return "manufacturerName"
+    case "2A24": return "modelNumber"
+    case "2A25": return "serialNumber"
+    case "2A27": return "hardwareRevision"
+    case "2A26": return "firmwareRevision"
+    case "2A28": return "softwareRevision"
+    case "2A23": return nil  // systemId is binary data, skip it
+    case "2A2A": return "regulatoryCertification"
+    case "2A50": return "pnpId"
+    default: 
+      print("⚠️ iOS Unknown DIS UUID received: \(uuidStr)")
+      return nil  // Skip unknown UUIDs
+    }
   }
 
   public func disInformationReceivedWithKeysAsStrings(
     _ identifier: String, key: String, value: String
   ) {
-    success("disInformationReceived", data: [identifier, key, value])
+      // Skip system ID and hex values (binary data that's not useful)
+      let lowercaseKey = key.lowercased()
+      if lowercaseKey.contains("systemid") || lowercaseKey.contains("_hex") {
+        print("📱 iOS DIS callback - Skipping key \(key) (binary/hex data)")
+        success("disInformationReceived", data: [identifier, key, value])
+        return
+      }
+      
+      // Cache the device information for later retrieval
+      setDeviceInfo(identifier, key, value)
+      
+      // Log for debugging
+      print("📱 iOS DIS callback - Device: \(identifier), Key: \(key), Value: \(value)")
+      
+      success("disInformationReceived", data: [identifier, key, value])
   }
 
   // MARK: Deprecated functions
@@ -610,6 +719,11 @@ public class SwiftPolarPlugin:
     // Do nothing
   }
 
+  // Note: The Polar SDK doesn't have a separate firmware update progress observer.
+  // Progress is reported through the FirmwareUpdateStatus Observable returned by updateFirmware()
+  // We would need to intercept those status updates and convert them to progress events.
+  // This is handled in the updateFirmware() method itself.
+
   func getAvailableOfflineRecordingDataTypes(
     _ call: FlutterMethodCall, _ result: @escaping FlutterResult
   ) {
@@ -623,10 +737,37 @@ public class SwiftPolarPlugin:
     _ = api.getAvailableOfflineRecordingDataTypes(identifier).subscribe(
       onSuccess: { dataTypes in
         // Map data types to their respective indices
-        let dataTypesIds = dataTypes.compactMap { PolarDeviceDataType.allCases.firstIndex(of: $0) }
-        // Safely convert indices to description strings and return
-        let dataTypesDescriptions = dataTypesIds.map { "\($0)" }
-        result(dataTypesDescriptions)
+        let dataTypesIds = dataTypes.compactMap { dataType -> Int? in
+          guard let index = PolarDeviceDataType.allCases.firstIndex(of: dataType) else {
+            print("⚠️ iOS Unknown data type received: \(dataType), skipping")
+            return nil
+          }
+          // Validate index is within valid range
+          guard index < PolarDeviceDataType.allCases.count else {
+            print("⚠️ iOS Invalid index \(index) for data type: \(dataType), skipping")
+            return nil
+          }
+          return index
+        }
+        // Encode as JSON string to match Android implementation
+        do {
+          let jsonData = try JSONSerialization.data(withJSONObject: dataTypesIds, options: [])
+          if let jsonString = String(data: jsonData, encoding: .utf8) {
+            result(jsonString)
+          } else {
+            result(
+              FlutterError(
+                code: "ENCODING_ERROR",
+                message: "Failed to convert JSON data to string",
+                details: nil))
+          }
+        } catch {
+          result(
+            FlutterError(
+              code: "ENCODING_ERROR",
+              message: "Failed to encode data types: \(error.localizedDescription)",
+              details: nil))
+        }
       },
       onFailure: { error in
         result(
@@ -1589,6 +1730,85 @@ public class SwiftPolarPlugin:
               details: nil))
         }
       )
+  }
+
+  // Note: iOS PolarBleSDK 6.9.0 doesn't have a requestDeviceInformation API like Android.
+  // Instead, we collect device information from the disInformationReceived callbacks
+  // and return the cached data when requested.
+  func requestDeviceInformation(_ call: FlutterMethodCall, _ result: @escaping FlutterResult) {
+    guard let identifier = call.arguments as? String else {
+      result(FlutterError(code: "INVALID_ARGUMENT",
+                        message: "Expected a device identifier as a String",
+                        details: nil))
+      return
+    }
+
+    // Log current cache state for debugging
+    print("📱 iOS requestDeviceInformation called for: \(identifier)")
+    if let cachedInfo = deviceInfoCache[identifier] {
+      print("📱 iOS cached info keys: \(cachedInfo.keys.sorted())")
+      for (key, value) in cachedInfo.sorted(by: { $0.key < $1.key }) {
+        print("📱 iOS   \(key): \(value)")
+      }
+    } else {
+      print("📱 iOS No cached info for device \(identifier)")
+    }
+    
+    // Get cached info, or use empty dict if not available yet
+    let cachedInfo = deviceInfoCache[identifier] ?? [:]
+    
+    // Map common DIS characteristic keys to the expected format
+    // The keys are based on Bluetooth DIS (Device Information Service) standard
+    // Note: Many Polar devices use softwareRevision instead of firmwareRevision
+    let info: [String: String] = [
+      "firmwareVersion": cachedInfo["softwareRevision"] ?? cachedInfo["firmwareRevision"] ?? cachedInfo["firmware_revision"] ?? cachedInfo["software_revision"] ?? "",
+      "hardwareCode": cachedInfo["hardwareCode"] ?? "",
+      "designRevision": cachedInfo["designRevision"] ?? "",
+      "manufactureDate": cachedInfo["manufactureDate"] ?? "",
+      "productionRevision": cachedInfo["productionRevision"] ?? "",
+      "manufacturerName": cachedInfo["manufacturerName"] ?? cachedInfo["manufacturer_name"] ?? "",
+      "batteryDeviceType": cachedInfo["batteryDeviceType"] ?? "",
+      "model": cachedInfo["modelNumber"] ?? cachedInfo["model_number"] ?? "",
+      "serialNumber": cachedInfo["serialNumber"] ?? cachedInfo["serial_number"] ?? "",
+      "pcbRevision": cachedInfo["pcbRevision"] ?? "",
+      "softwareRevision": cachedInfo["softwareRevision"] ?? cachedInfo["software_revision"] ?? "",
+      "hardwareRevision": cachedInfo["hardwareRevision"] ?? cachedInfo["hardware_revision"] ?? ""
+    ]
+    
+    print("📱 iOS Returning device info: \(info)")
+    
+    guard let jsonData = try? JSONSerialization.data(withJSONObject: info, options: []),
+          let jsonString = String(data: jsonData, encoding: .utf8) else {
+      result(FlutterError(
+        code: "ENCODING_ERROR",
+        message: "Failed to encode device information",
+        details: nil))
+      return
+    }
+    result(jsonString)
+  }
+
+  // Note: iOS PolarBleSDK 6.9.0 doesn't have a requestBatteryStatus API like Android.
+  // Instead, we collect battery level from the batteryLevelReceived callbacks
+  // and return the cached data when requested.
+  func requestBatteryStatus(_ call: FlutterMethodCall, _ result: @escaping FlutterResult) {
+    guard let identifier = call.arguments as? String else {
+      result(FlutterError(code: "INVALID_ARGUMENT",
+                        message: "Expected a device identifier as a String",
+                        details: nil))
+      return
+    }
+
+    // Check if we have cached battery level for this identifier
+    guard let batteryLevel = batteryLevelCache[identifier] else {
+      result(FlutterError(
+        code: "NO_DATA_AVAILABLE",
+        message: "Battery level not yet received. Please connect to the device first and wait for battery data to be received via callbacks.",
+        details: nil))
+      return
+    }
+    
+    result(batteryLevel)
   }
 
   func checkFirmwareUpdate(_ call: FlutterMethodCall, _ result: @escaping FlutterResult) {

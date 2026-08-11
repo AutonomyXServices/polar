@@ -46,7 +46,10 @@ import io.flutter.plugin.common.MethodCall
 import io.flutter.plugin.common.MethodChannel
 import io.flutter.plugin.common.MethodChannel.MethodCallHandler
 import io.flutter.plugin.common.MethodChannel.Result
+import io.reactivex.rxjava3.core.Flowable
+import io.reactivex.rxjava3.core.Observable
 import io.reactivex.rxjava3.disposables.Disposable
+import io.reactivex.rxjava3.schedulers.Schedulers
 import java.lang.reflect.Type
 import java.time.Instant
 import java.time.LocalDate
@@ -202,6 +205,8 @@ class PolarPlugin :
             "setLedConfig" -> setLedConfig(call, result)
             "doFactoryReset" -> doFactoryReset(call, result)
             "doRestart" -> doRestart(call, result)
+            "checkFirmwareUpdate" -> checkFirmwareUpdate(call, result)
+            "updateFirmware" -> updateFirmware(call, result)
             "enableSdkMode" -> enableSdkMode(call, result)
             "disableSdkMode" -> disableSdkMode(call, result)
             "setAutomaticOHRMeasurementEnabled" -> setAutomaticOHRMeasurementEnabled(call, result)
@@ -232,8 +237,8 @@ class PolarPlugin :
             "getActivitySampleData" -> getActivitySampleData(call, result)
             "sendInitializationAndStartSyncNotifications" -> sendInitializationAndStartSyncNotifications(call, result)
             "sendTerminateAndStopSyncNotifications" -> sendTerminateAndStopSyncNotifications(call, result)
-            "checkFirmwareUpdate" -> checkFirmwareUpdate(call, result)
-            "updateFirmware" -> updateFirmware(call, result)
+            "requestDeviceInformation" -> requestDeviceInformation(call, result)
+            "requestBatteryStatus" -> requestBatteryStatus(call, result)
             else -> result.notImplemented()
         }
     }
@@ -639,7 +644,12 @@ class PolarPlugin :
         val arguments = call.arguments as List<*>
         val identifier = arguments[0] as String
         val feature = gson.fromJson(arguments[1] as String, PolarDeviceDataType::class.java)
-        val settings = gson.fromJson(arguments[2] as String, PolarSensorSetting::class.java)
+        // settings is null for data types without sensor settings (e.g. PPI).
+        // Casting a null argument to non-nullable String threw
+        // "null cannot be cast to non-null type kotlin.String", so handle null.
+        val settings = (arguments[2] as String?)?.let {
+            gson.fromJson(it, PolarSensorSetting::class.java)
+        }
 
         wrapper.api
             .startOfflineRecording(identifier, feature, settings)
@@ -1447,16 +1457,33 @@ class PolarPlugin :
             return
         }
 
-        wrapper.api
-            .checkFirmwareUpdate(identifier)
+        // SDK 6.16.1's Android checkFirmwareUpdate is EAGER: it runs a blocking PFTP
+        // read (readDeviceFirmwareInfo(...).blockingGet(), BDBleApiImpl.kt:3186) on the
+        // calling thread BEFORE constructing the Observable, and failures in that phase
+        // are thrown synchronously rather than delivered to onError. Called directly
+        // from the platform main thread (as method-channel handlers are), that parks the
+        // UI thread — up to the SDK's 90s PFTP timeout, or indefinitely while the
+        // offline-recording drain holds the PFTP mutex — and no event is ever emitted.
+        // defer + subscribeOn(io) makes the whole call lazy on a background thread, so
+        // both the hang and the sync throw become observable outcomes, and the SDK's
+        // synchronous Retrofit call also runs off-main. (iOS's SDK is fully reactive,
+        // which is why the identical Dart code works there.)
+        Observable.defer { wrapper.api.checkFirmwareUpdate(identifier) }
+            .subscribeOn(Schedulers.io())
             .subscribe({
                 val json = gson.toJson(checkFirmwareUpdateStatusToMap(it))
                 wrapper.success("firmwareUpdateCheckStatusReceived", listOf(identifier, json))
                 runOnUiThread { result.success(null) }
             }, {
-                runOnUiThread {
-                    result.error(it.toString(), it.message, null)
-                }
+                // Surface the error as a `failed` event (mirrors iOS). The Dart layer
+                // invokes this method without awaiting its result and only listens to
+                // the event channel, so a result.error(...) here would be silently
+                // dropped. wrapper.success hops to the UI thread internally.
+                val failedJson = gson.toJson(
+                    mapOf("type" to "failed", "details" to (it.message ?: it.toString()))
+                )
+                wrapper.success("firmwareUpdateCheckStatusReceived", listOf(identifier, failedJson))
+                runOnUiThread { result.success(null) }
             })
     }
 
@@ -1476,15 +1503,24 @@ class PolarPlugin :
             return
         }
 
-        val flowable = if (firmwareUrl != null) {
-            wrapper.api.updateFirmware(identifier, firmwareUrl)
-        } else {
-            wrapper.api.updateFirmware(identifier)
+        // Unlike checkFirmwareUpdate, the SDK's updateFirmware body is already lazy
+        // (inside Observable.create) and the SDK itself subscribes it on Schedulers.io
+        // (BDBleApiImpl.kt:2938-2940, :3131-3132) — it never blocked the caller thread.
+        // The defer + subscribeOn wrapper here is defense-in-depth only: it keeps both
+        // firmware paths uniform and guards against a future SDK version regressing to
+        // an eager call-time body.
+        val flowable = Flowable.defer {
+            if (firmwareUrl != null) {
+                wrapper.api.updateFirmware(identifier, firmwareUrl)
+            } else {
+                wrapper.api.updateFirmware(identifier)
+            }
         }
 
         var lastStatus: FirmwareUpdateStatus? = null
 
         flowable
+            .subscribeOn(Schedulers.io())
             .doOnNext { lastStatus = it }
             .subscribe({
                 val json = gson.toJson(firmwareUpdateStatusToMap(it))
@@ -1500,9 +1536,14 @@ class PolarPlugin :
                     wrapper.success("firmwareUpdateStatusReceived", listOf(identifier, completedJson))
                     runOnUiThread { result.success(null) }
                 } else {
-                    runOnUiThread {
-                        result.error(error.toString(), error.message, null)
-                    }
+                    // Mirror the check path: surface a `failed` event so the Dart update
+                    // stream emits instead of the result.error being dropped (same
+                    // invokeMethod-without-await pattern), which would hang the UI.
+                    val failedJson = gson.toJson(
+                        mapOf("type" to "failed", "details" to (error.message ?: error.toString()))
+                    )
+                    wrapper.success("firmwareUpdateStatusReceived", listOf(identifier, failedJson))
+                    runOnUiThread { result.success(null) }
                 }
             }, {
                 runOnUiThread { result.success(null) }
@@ -1537,6 +1578,88 @@ class PolarPlugin :
             is FirmwareUpdateStatus.FwUpdateFailed -> mapOf("type" to "failed", "details" to status.details)
         }
     }
+
+    // Note: Android PolarBleSDK doesn't have a requestDeviceInformation API.
+    // Instead, we cache device information from the disInformationReceived callbacks
+    // and return the cached data when requested.
+    private fun requestDeviceInformation(call: MethodCall, result: Result) {
+        val identifier = call.arguments as? String ?: run {
+            result.error("INVALID_ARGUMENT", "Expected a device identifier as a String", null)
+            return
+        }
+
+        // Get cached info, or use empty map if not available yet
+        val cachedInfo = wrapper.deviceInfoCache[identifier] ?: mapOf()
+        
+        // Map DIS UUIDs and keys to the expected format
+        // Common DIS characteristic UUIDs:
+        // 00002a26-0000-1000-8000-00805f9b34fb = Firmware Revision String
+        // 00002a28-0000-1000-8000-00805f9b34fb = Software Revision String  
+        // 00002a27-0000-1000-8000-00805f9b34fb = Hardware Revision String
+        // 00002a29-0000-1000-8000-00805f9b34fb = Manufacturer Name String
+        // 00002a24-0000-1000-8000-00805f9b34fb = Model Number String
+        // 00002a25-0000-1000-8000-00805f9b34fb = Serial Number String
+        
+        val info = mapOf(
+            "firmwareVersion" to (cachedInfo["00002a26-0000-1000-8000-00805f9b34fb"] 
+                ?: cachedInfo["firmwareRevision"] 
+                ?: cachedInfo["softwareRevision"]
+                ?: cachedInfo["00002a28-0000-1000-8000-00805f9b34fb"] 
+                ?: ""),
+            "hardwareCode" to (cachedInfo["hardwareCode"] ?: ""),
+            "designRevision" to (cachedInfo["designRevision"] ?: ""),
+            "manufactureDate" to (cachedInfo["manufactureDate"] ?: ""),
+            "productionRevision" to (cachedInfo["productionRevision"] ?: ""),
+            "manufacturerName" to (cachedInfo["00002a29-0000-1000-8000-00805f9b34fb"] 
+                ?: cachedInfo["manufacturerName"] 
+                ?: ""),
+            "batteryDeviceType" to (cachedInfo["batteryDeviceType"] ?: ""),
+            "model" to (cachedInfo["00002a24-0000-1000-8000-00805f9b34fb"] 
+                ?: cachedInfo["modelNumber"] 
+                ?: ""),
+            "serialNumber" to (cachedInfo["00002a25-0000-1000-8000-00805f9b34fb"] 
+                ?: cachedInfo["serialNumber"] 
+                ?: ""),
+            "pcbRevision" to (cachedInfo["pcbRevision"] ?: ""),
+            "softwareRevision" to (cachedInfo["00002a28-0000-1000-8000-00805f9b34fb"] 
+                ?: cachedInfo["softwareRevision"] 
+                ?: ""),
+            "hardwareRevision" to (cachedInfo["00002a27-0000-1000-8000-00805f9b34fb"] 
+                ?: cachedInfo["hardwareRevision"] 
+                ?: "")
+        )
+        
+        runOnUiThread {
+            result.success(gson.toJson(info))
+        }
+    }
+
+    // Note: Android PolarBleSDK doesn't have a requestBatteryStatus API.
+    // Instead, we cache battery level from the batteryLevelReceived callbacks
+    // and return the cached data when requested.
+    private fun requestBatteryStatus(call: MethodCall, result: Result) {
+        val identifier = call.arguments as? String ?: run {
+            result.error("INVALID_ARGUMENT", "Expected a device identifier as a String", null)
+            return
+        }
+
+        // Check if we have cached battery level for this identifier
+        val batteryLevel = wrapper.batteryLevelCache[identifier]
+        
+        if (batteryLevel != null) {
+            runOnUiThread {
+                result.success(batteryLevel)
+            }
+        } else {
+            runOnUiThread {
+                result.error(
+                    "NO_DATA_AVAILABLE",
+                    "Battery level not yet received. Please connect to the device first and wait for battery data to be received via callbacks.",
+                    null
+                )
+            }
+        }
+    }
     }
 
 class PolarWrapper(
@@ -1547,10 +1670,23 @@ class PolarWrapper(
             PolarBleSdkFeature.values().toSet(),
         ),
     private val sinks: MutableMap<Int, EventSink> = mutableMapOf(),
+    internal val deviceInfoCache: MutableMap<String, MutableMap<String, String>> = mutableMapOf(),
+    internal val batteryLevelCache: MutableMap<String, Int> = mutableMapOf(),
 ) : PolarBleApiCallbackProvider {
     init {
         android.util.Log.d("PolarPlugin", "PolarWrapper init: setting API callback")
         api.setApiCallback(this)
+        // Route Polar SDK internal logs (PFTP requests, timeouts, FWU progress) to
+        // logcat — release builds included. Without this the SDK's logger is null and
+        // every internal diagnostic is silently dropped.
+        // Filter out BleLogger.d_hex lines (formatted "... HEX: <bytes>"): they dump
+        // every PMD/PFTP packet — raw physiological bytes — which floods logd (chatty
+        // rate-limiting would then drop the diagnostics we want) and doesn't belong in
+        // participants' logcat/bug reports.
+        // View with: adb logcat -s PolarSDK:D PolarPlugin:D
+        api.setApiLogger { str ->
+            if (!str.contains(" HEX: ")) android.util.Log.d("PolarSDK", str)
+        }
     }
 
     fun addSink(
@@ -1635,6 +1771,10 @@ class PolarWrapper(
         uuid: UUID,
         value: String,
     ) {
+        // Cache device information
+        val cache = deviceInfoCache.getOrPut(identifier) { mutableMapOf() }
+        cache[uuid.toString()] = value
+        
         success("disInformationReceived", listOf(identifier, uuid.toString(), value))
     }
 
@@ -1642,6 +1782,10 @@ class PolarWrapper(
         identifier: String,
         disInfo: DisInfo,
     ) {
+        // Cache device information using DisInfo
+        val cache = deviceInfoCache.getOrPut(identifier) { mutableMapOf() }
+        cache[disInfo.key] = disInfo.value
+        
         success("disInformationReceived", listOf(identifier, disInfo.key, disInfo.value))
     }
 
@@ -1649,6 +1793,9 @@ class PolarWrapper(
         identifier: String,
         level: Int,
     ) {
+        // Cache battery level
+        batteryLevelCache[identifier] = level
+        
         success("batteryLevelReceived", listOf(identifier, level))
     }
 
@@ -1681,6 +1828,7 @@ class PolarWrapper(
     ) {
         success("powerSourcesStateReceived", listOf(identifier, gson.toJson(powerSourcesState)))
     }
+
 }
 
 class StreamingChannel(
